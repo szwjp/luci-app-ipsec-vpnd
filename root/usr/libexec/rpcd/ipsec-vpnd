@@ -25,10 +25,14 @@ LOCK_FILE="/tmp/.luci-app-ipsec-vpnd-sessions.lock"
 # Best-effort advisory lock: serialises the read/merge/write against the updown
 # hook. If flock is unavailable each writer still uses its own tmp, so the worst
 # case is a lost update in a tiny race window, never a corrupted file.
+#
+# 注意 busybox 的 flock 不支持 `-w`（真机实测：flock: unrecognized option: w），
+# 写成 `flock -w 5 9` 会一直失败并被 `|| return 0` 吞掉 —— 锁等于没有。这里
+# 用 `-n` 先试一次非阻塞，失败再退回阻塞式 flock（busybox 与 util-linux 都支持）。
 flock_lock() {
 	command -v flock >/dev/null 2>&1 || return 0
 	exec 9>"$LOCK_FILE" 2>/dev/null || return 0
-	flock -w 5 9 2>/dev/null || return 0
+	flock -n 9 2>/dev/null || flock 9 2>/dev/null || return 0
 }
 flock_unlock() {
 	command -v flock >/dev/null 2>&1 || return 0
@@ -183,6 +187,7 @@ FILENAME == state {
 	gsub(/[[:cntrl:]]/, "", key)
 	if (!(key in seen)) { seen[key] = 1; order[++n] = key }
 	hu[key] = $2; hr[key] = $3; hv[key] = $4; ha[key] = $5; hl[key] = $6
+	historic[key] = 1
 	gsub(/[[:cntrl:]]/, "", hu[key]); gsub(/[[:cntrl:]]/, "", hr[key])
 	gsub(/[[:cntrl:]]/, "", hv[key]); gsub(/[[:cntrl:]]/, "", ha[key])
 	next
@@ -195,7 +200,11 @@ FILENAME == state {
 	gsub(/[[:cntrl:]]/, "", key)
 	active[key] = 1
 	if (!(key in seen)) { seen[key] = 1; order[++n] = key }
-	hu[key] = $2; hr[key] = $3; hv[key] = $4; ha[key] = $5; hl[key] = now
+	hu[key] = $2; hr[key] = $3; hv[key] = $4; ha[key] = $5
+	# last_seen 只在客户端第一次出现时写 now。每轮都写的话下面的 cmp 永远
+	# 不相等，页面开着时每 5 秒就往 /etc 重写一次状态文件 —— 持续擦写闪存。
+	# 历史文件里已有这一行（historic）就沿用原来的时间戳。
+	if (!(key in historic)) hl[key] = now
 	gsub(/[[:cntrl:]]/, "", hu[key]); gsub(/[[:cntrl:]]/, "", hr[key])
 	gsub(/[[:cntrl:]]/, "", hv[key]); gsub(/[[:cntrl:]]/, "", ha[key])
 }
@@ -238,9 +247,13 @@ END {
 
 	# rewrite persisted history (drop online flag; recomputed each call)
 	# 只写保留下来的行，超出的旧记录就此淘汰。
+	# 在线行的 age 每轮都递增（"10 seconds" -> "15 seconds"），写进文件就会
+	# 让下面的 cmp 永远判定"有变化"，页面开着时每 5 秒重写一次 /etc —— 持续
+	# 擦写闪存。所以在线行的 age 不落盘，历史行（离线）的 age 原样保留。
 	for (i = 1; i <= nc; i++) {
 		k = out[i]
-		printf "%s\t%s\t%s\t%s\t%s\t%s\n", k, hu[k], hr[k], hv[k], ha[k], hl[k] > state_tmp
+		if (active[k]) printf "%s\t%s\t%s\t%s\t%s\t%s\n", k, hu[k], hr[k], hv[k], "", hl[k] > state_tmp
+		else printf "%s\t%s\t%s\t%s\t%s\t%s\n", k, hu[k], hr[k], hv[k], ha[k], hl[k] > state_tmp
 	}
 }' "$STATE_FILE" "$online_tmp"
 
@@ -249,10 +262,12 @@ END {
 	# rewrite the persisted history only when it actually changed, so an idle
 	# 5s poll doesn't keep re-writing the state file on flash.
 	if [ -s "$SESSIONS_TMP" ] && ! cmp -s "$SESSIONS_TMP" "$STATE_FILE"; then
-		mv "$SESSIONS_TMP" "$STATE_FILE"
+		# 搬进 /etc 之前先收紧权限：mv 会把临时文件（rpcd umask 下的 0644）
+		# 带过去，先 mv 后 chmod 会留下一个"用户名+公网 IP 可被读取"的窗口。
+		chmod 600 "$SESSIONS_TMP"
+		mv "$SESSIONS_TMP" "$STATE_FILE" || cat "$SESSIONS_TMP" > "$STATE_FILE"
 	fi
 	rm -f "$SESSIONS_TMP"
-	# 状态文件里有客户端用户名与公网 IP，权限收紧到 0600
 	chmod 600 "$STATE_FILE" 2>/dev/null
 	flock_unlock
 	return $rc
@@ -262,6 +277,25 @@ apply() {
 	# 把 UCI 配置渲染成 strongSwan 配置，然后按 enabled 启停服务。
 	# charon 由 strongSwan 原生的 `ipsec` 服务托管，本包不再自建服务实例。
 	local render_out render_rc enabled
+
+	# enabled 是总开关。必须在 render 之前读：依赖损坏时 render 会失败，
+	# 而"关开关"恰恰是最该在这种时候也能生效的操作 —— 先 render 后 stop
+	# 的话，用户卸掉 strongswan 之后连服务都停不下来。
+	enabled="$(uci -q get ipsec-vpnd.ipsec.enabled)"
+
+	if [ "$enabled" != "1" ]; then
+		/etc/init.d/ipsec disable >/dev/null 2>&1
+		/etc/init.d/ipsec stop >/dev/null 2>&1
+		# 配置里也不留 conn，否则服务被别的东西拉起时仍会接受连接。
+		# 失败不阻塞：停用是用户的明确意图，渲染出问题也不该让它失效。
+		/usr/lib/ipsec/luci-ipsec-vpnd-render >/dev/null 2>&1
+		json_init
+		json_add_int code 0
+		json_add_string message "disabled"
+		json_dump
+		return 0
+	fi
+
 	render_out="$(/usr/lib/ipsec/luci-ipsec-vpnd-render 2>&1)"
 	render_rc=$?
 	if [ "$render_rc" -ne 0 ]; then
@@ -274,19 +308,11 @@ apply() {
 		return 1
 	fi
 
-	# enabled 是总开关：关掉时连服务一起停，否则页面上开关是"关"、
-	# 服务却还在跑，charon 也不会因为配置里没有 conn 就自己退出。
-	enabled="$(uci -q get ipsec-vpnd.ipsec.enabled)"
-	if [ "$enabled" = "1" ]; then
-		/etc/init.d/ipsec enable >/dev/null 2>&1
-		# 只有配置真的变了才重启服务：别的页面触发一次 apply 不应该
-		# 把正在跑的 VPN 连接踢掉。
-		if [ "$render_out" = "changed" ] || ! /etc/init.d/ipsec status >/dev/null 2>&1; then
-			/etc/init.d/ipsec restart >/dev/null 2>&1
-		fi
-	else
-		/etc/init.d/ipsec disable >/dev/null 2>&1
-		/etc/init.d/ipsec stop >/dev/null 2>&1
+	/etc/init.d/ipsec enable >/dev/null 2>&1
+	# 只有配置真的变了才重启服务：别的页面触发一次 apply 不应该
+	# 把正在跑的 VPN 连接踢掉。
+	if [ "$render_out" = "changed" ] || ! /etc/init.d/ipsec status >/dev/null 2>&1; then
+		/etc/init.d/ipsec restart >/dev/null 2>&1
 	fi
 
 	json_init

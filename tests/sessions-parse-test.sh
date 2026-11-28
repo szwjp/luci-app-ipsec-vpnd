@@ -100,10 +100,35 @@ STATE_FILE="$STATE_FILE" SESSIONS_TMP="$SESSIONS_TMP" online_tmp="$online_tmp" n
 	. "$TMP/merge.sh" > "$TMP/json"
 
 json="$(cat "$TMP/json")"
-check "脏行被丢弃" "0" "$(printf '%s\n' "$json" | grep -c '"user":"ev"')"
-check "合法历史行仍在" "1" "$(printf '%s\n' "$json" | grep -c '"user":"bad"')"
-check "vip_pending 标记存在" "1" "$(printf '%s\n' "$json" | grep -c '"vip_pending":true')"
-check "有地址的在线行不带 vip_pending" "1" "$(printf '%s\n' "$json" | grep -c '"vip":"10.9.8.10"')"
+# 脏行被丢弃：必须按"整个 user 字段"判断。原来的断言查 `"user":"ev"`，
+# 而脏行解析出来是 `"user":"ev\til|10.0.0.2"`，字符串里根本没有 `ev` 结尾的
+# 字段，即使不丢弃脏行测试也照样通过 —— 是假通过。
+check "脏行被丢弃（没有以 ev 开头的 user 字段）" "0" "$(printf '%s' "$json" | grep -o '"user":"ev[^"]*"' | wc -l | tr -d ' ')"
+check "脏行没有被当成一条合法记录（总条数为 3）" "3" "$(printf '%s' "$json" | grep -o '"user":' | wc -l | tr -d ' ')"
+check "合法历史行仍在" "1" "$(printf '%s' "$json" | grep -c '"user":"bad"')"
+# vip_pending 必须只出现在没有地址的那一条上。原来的断言按"行"计数，
+# JSON 是一整行，把标记加到每一条也能通过 —— 也是假通过。
+check "vip_pending 标记只出现在没地址的会话上" "1" "$(printf '%s' "$json" | grep -o '"vip_pending":true' | wc -l | tr -d ' ')"
+check "有地址的在线行不带 vip_pending" "0" "$(printf '%s' "$json" | grep -o '"vip":"10.9.8.10","age":"[^"]*","online":true,"vip_pending":true' | wc -l | tr -d ' ')"
+check "没地址的在线行带 vip_pending" "1" "$(printf '%s' "$json" | grep -o '"vip":"","age":"[^"]*","online":true,"vip_pending":true' | wc -l | tr -d ' ')"
+
+# 在线行的 age 每轮都在变；写进状态文件会让下面的 cmp 永远判定"有变化"，
+# 页面开着时每 5 秒重写一次 /etc（持续擦写闪存）。所以在线行落盘时 age 必须为空。
+online_saved="$(awk -F'\t' -v OFS='\t' '$1 == "good|10.0.0.1" { print $5 }' "$SESSIONS_TMP")"
+check "在线行的 age 不落盘（避免每 5s 重写 flash）" "" "$online_saved"
+
+# 同一份输入再跑一轮：状态文件输出必须与上一轮逐字节相同，否则就是每轮都在写盘。
+# 注意第二轮的状态输入必须是第一轮的输出（模拟真实轮询：上一轮已落盘）。
+cp "$SESSIONS_TMP" "$TMP/state.prev"
+cp "$SESSIONS_TMP" "$STATE_FILE"
+# age 递增是真实情况，第二轮也让它变
+printf 'good|10.0.0.1\tgood\t10.0.0.1\t10.9.8.10\t15 seconds\n' \
+	'pending|10.0.0.9\tpending\t10.0.0.9\t\t8 seconds\n' > "$online_tmp"
+now=2000005
+STATE_FILE="$STATE_FILE" SESSIONS_TMP="$SESSIONS_TMP" online_tmp="$online_tmp" now="$now" \
+	. "$TMP/merge.sh" > /dev/null
+check "轮询一轮后落盘内容不变（不会每轮写 flash）" "0" \
+	"$(cmp -s "$TMP/state.prev" "$SESSIONS_TMP" && echo 0 || echo 1)"
 
 # --- 4. 历史上限 200 --------------------------------------------------------
 : > "$STATE_FILE"

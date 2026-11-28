@@ -50,6 +50,7 @@ find "$TEMP_PKG_DIR" -name '.DS_Store' -delete
 
 cat > "$TEMP_PKG_DIR/lib/upgrade/keep.d/$PKG_NAME" <<-EOF
 /etc/config/ipsec-vpnd
+/etc/luci-app-ipsec-vpnd-sessions.state
 EOF
 
 po2lmo "$PKG_DIR/po/zh_Hans/ipsec-vpnd.po" "$TEMP_PKG_DIR/usr/lib/lua/luci/i18n/ipsec-vpnd.zh-cn.lmo"
@@ -187,7 +188,7 @@ default_prerm' > "$TEMP_DIR/pre-deinstall"
 		--script "post-upgrade:$TEMP_DIR/post-upgrade" \
 		--script "pre-upgrade:$TEMP_DIR/pre-upgrade" \
 		--script "pre-deinstall:$TEMP_DIR/pre-deinstall" \
-		--info "depends:libc kmod-tun strongswan-minimal strongswan-default strongswan-mod-kernel-libipsec" \
+		--info "depends:libc kmod-tun strongswan strongswan-minimal strongswan-default strongswan-mod-kernel-libipsec" \
 		--files "$TEMP_PKG_DIR" \
 		--output "$TEMP_DIR/${PKG_NAME}-${PKG_VERSION}.apk"
 
@@ -198,7 +199,7 @@ else
 	cat > "$TEMP_PKG_DIR/CONTROL/control" <<-EOF
 		Package: $PKG_NAME
 		Version: $PKG_VERSION
-		Depends: libc, kmod-tun, strongswan-minimal, strongswan-default, strongswan-mod-kernel-libipsec
+		Depends: libc, kmod-tun, strongswan, strongswan-minimal, strongswan-default, strongswan-mod-kernel-libipsec
 		Source: https://github.com/szwjp/luci-app-ipsec-vpnd
 		SourceName: $PKG_NAME
 		Section: luci
