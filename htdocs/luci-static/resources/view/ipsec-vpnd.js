@@ -263,17 +263,33 @@ return view.extend({
 
 		// 凭据只允许可打印 ASCII（不含空格、引号、反斜杠）：这些值会直接写进
 		// strongSwan 的 ipsec.secrets，引号/反斜杠会破坏文件语法导致整个服务
-		// 起不来。后端 render 同样会校验并拒绝，这里先在前端提示。
+		// 起不来。后端 render 里的 bad_value() 用同一套规则，两边必须一致。
+		//
+		// 不要用 uciname：它的正则只有 [a-zA-Z0-9_]，比后端严格得多，
+		// 会把 john.doe / user@example.com / vpn-user 这类既有账号判成非法，
+		// 导致升级后整个表单都存不了（连关服务都做不到）。
+		const vp = function(section_id, value) {
+			if (value == null || value === '')
+				return true;
+			if (/[^\x21-\x7e]/.test(value))
+				return _('Only printable ASCII is allowed: no spaces, tabs or other control characters.');
+			if (/["\\]/.test(value))
+				return _('The characters " and \\ are not allowed: they break the ipsec.secrets syntax.');
+			return true;
+		};
+
 		o = s.option(form.Value, 'account', _('Account'));
-		o.datatype = 'and(uciname,minlength(1))';
+		o.validate = vp;
 		o.rmempty = false;
 
 		o = s.option(form.Value, 'password', _('Password'));
 		o.password = true;
+		o.validate = vp;
 		o.rmempty = false;
 
 		o = s.option(form.Value, 'secret', _('Secret Pre-Shared Key'));
 		o.password = true;
+		o.validate = vp;
 		o.rmempty = false;
 
 		o = s.option(form.Flag, 'ikev2', _('Enable IKEv2 (PSK + MOBIKE)'),

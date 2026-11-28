@@ -81,16 +81,28 @@ bad_value() {
 }
 
 # 默认占位凭据必须换掉才能启用：否则一键打开就是一个弱 PSK + 弱口令的 VPN 服务端。
+#
+# 只检查真正会用到的字段：secret 是 IKEv1/IKEv2 共用的 PSK，始终检查；
+# account/password 只用于 XAuth，vt_ikev1=0 时（strongSwan 6.1 无 xauth-generic，
+# 只提供 IKEv2）它们根本不会写进 ipsec.secrets，此时还拿默认值拦启用，
+# 等于让用户去改一个他用不到的字段，而且改完也照样开不起来。
 if [ "$vt_enabled" = "1" ]; then
-	for _pair in "account:$vt_account" "password:$vt_password" "secret:$vt_secret"; do
-		case "${_pair#*:}" in
+	_check_defaults() {
+		# _check_defaults <显示名> <值>
+		case "$2" in
 			changeme|vpnuser)
-				printf 'luci-ipsec-vpnd-render: %s 仍是默认占位值，请先在页面上改成自己的再启用\n' "${_pair%%:*}" >&2
-				logger -t ipsec-vpnd "${_pair%%:*} 仍是默认占位值，拒绝启用"
+				printf 'luci-ipsec-vpnd-render: %s 仍是默认占位值，请先在页面上改成自己的再启用\n' "$1" >&2
+				logger -t ipsec-vpnd "$1 仍是默认占位值，拒绝启用"
 				exit 1
 				;;
 		esac
-	done
+	}
+	_check_defaults secret "$vt_secret"
+	if [ "$vt_ikev1" = "1" ]; then
+		_check_defaults account "$vt_account"
+		_check_defaults password "$vt_password"
+	fi
+	unset -f _check_defaults
 	bad_value clientip "$vt_clientip" || exit 1
 	bad_value clientdns "$vt_clientdns" || exit 1
 	bad_value account "$vt_account" || exit 1

@@ -180,7 +180,7 @@ apk add --allow-untrusted luci-i18n-ipsec-vpnd-zh-cn-*.apk   # 可选
 或者从 release 装（GitHub Actions 自动把每次 main 提交 publish 到 `IPSec VPND Latest Build` release，注意该 release 每次推送会重建，文件名里的版本号会变）：
 
 ```sh
-apk add --allow-untrusted https://github.com/szwjp/luci-app-ipsec-vpnd/releases/download/luci-app-ipsec-vpnd/luci-app-ipsec-vpnd-27.906.25.12-r22.apk
+apk add --allow-untrusted https://github.com/szwjp/luci-app-ipsec-vpnd/releases/download/luci-app-ipsec-vpnd/luci-app-ipsec-vpnd-27.906.25.12-r23.apk
 ```
 
 ### 自己构建（社区分发 / 自己做 firmware）

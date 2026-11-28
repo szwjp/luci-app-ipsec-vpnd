@@ -27,12 +27,24 @@ LOCK_FILE="/tmp/.luci-app-ipsec-vpnd-sessions.lock"
 # case is a lost update in a tiny race window, never a corrupted file.
 #
 # 注意 busybox 的 flock 不支持 `-w`（真机实测：flock: unrecognized option: w），
-# 写成 `flock -w 5 9` 会一直失败并被 `|| return 0` 吞掉 —— 锁等于没有。这里
-# 用 `-n` 先试一次非阻塞，失败再退回阻塞式 flock（busybox 与 util-linux 都支持）。
+# 写成 `flock -w 5 9` 会一直失败并被 `|| return 0` 吞掉 —— 锁等于没有。
+#
+# 也不能退回 `flock 9`（无超时阻塞）：updown 钩子由 charon 调用，一旦它在持锁
+# 期间卡住，rpcd 的 sessions 会永久挂起，LuCI 每 5s 的轮询随之全部堆积，
+# 只能重启 rpcd 才能恢复。busybox 既没有 -w 也没有 timeout，所以自己重试：
+# 最多等约 3s，仍取不到就无锁继续 —— 宁可冒一次丢更新的风险，也不要挂死轮询。
 flock_lock() {
 	command -v flock >/dev/null 2>&1 || return 0
 	exec 9>"$LOCK_FILE" 2>/dev/null || return 0
-	flock -n 9 2>/dev/null || flock 9 2>/dev/null || return 0
+	flock -n 9 2>/dev/null && return 0
+	_tries=0
+	while [ "$_tries" -lt 3 ]; do
+		sleep 1
+		flock -n 9 2>/dev/null && return 0
+		_tries=$((_tries + 1))
+	done
+	logger -t ipsec-vpnd "状态文件锁等待超时，本次无锁继续"
+	return 0
 }
 flock_unlock() {
 	command -v flock >/dev/null 2>&1 || return 0
@@ -171,6 +183,12 @@ sessions() {
 	# serialize read/merge/write with the updown hook
 	flock_lock
 
+	# 先把临时文件建好并收紧权限，再让 awk 往里写。
+	# awk 的 `> state_tmp` 是新建文件，权限取进程 umask（真机是 0022 → 0644），
+	# 而这个文件里是用户名 + 公网 IP。等 awk 写完再 chmod 的话，中间那段
+	# 全量内容已经以 0644 落到 /tmp 上了 —— 每 5s 的一轮轮询都会重现这个窗口。
+	: > "$SESSIONS_TMP" && chmod 600 "$SESSIONS_TMP"
+
 	awk -F'\t' -v now="$now" -v MAXROWS=200 -v state_tmp="$SESSIONS_TMP" -v state="$STATE_FILE" '
 function jesc(s) {
 	gsub(/\\/, "\\\\", s)
@@ -261,10 +279,8 @@ END {
 	rm -f "$online_tmp"
 	# rewrite the persisted history only when it actually changed, so an idle
 	# 5s poll doesn't keep re-writing the state file on flash.
+	# 临时文件在 awk 之前就已建成 0600，这里不再需要补 chmod。
 	if [ -s "$SESSIONS_TMP" ] && ! cmp -s "$SESSIONS_TMP" "$STATE_FILE"; then
-		# 搬进 /etc 之前先收紧权限：mv 会把临时文件（rpcd umask 下的 0644）
-		# 带过去，先 mv 后 chmod 会留下一个"用户名+公网 IP 可被读取"的窗口。
-		chmod 600 "$SESSIONS_TMP"
 		mv "$SESSIONS_TMP" "$STATE_FILE" || cat "$SESSIONS_TMP" > "$STATE_FILE"
 	fi
 	rm -f "$SESSIONS_TMP"

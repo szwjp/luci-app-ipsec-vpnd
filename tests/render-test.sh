@@ -266,6 +266,38 @@ rc="$(run_render "$TMP/uci")"
 check "默认占位凭据时拒绝启用" "1" "$([ "$rc" != "0" ] && echo 1 || echo 0)"
 check "默认占位凭据时不写 ipsec.secrets" "0" "$([ -e "$TMP/etc/ipsec.secrets" ] && echo 1 || echo 0)"
 
+# IKEv1 不可用时 account/password 不进 ipsec.secrets，不该再拦启用：
+# 否则只启用 IKEv2 的用户永远开不了服务，且报错指向一个他用不到的字段。
+rm -f "$TMP/etc/ipsec.secrets"
+{
+	echo "enabled=1"
+	echo "clientip=10.9.8.10/24"
+	echo "clientdns=10.9.8.1"
+	echo "account=vpnuser"
+	echo "password=changeme"
+	echo "secret=MyStrongPsk2026"
+	echo "ikev2=1"
+} > "$TMP/uci"
+mv "$TMP/xauth-generic.conf" "$TMP/xauth-generic.conf.off"
+rc="$(run_render "$TMP/uci")"
+check "IKEv1 不可用时默认 account/password 不阻塞 IKEv2" "0" "$rc"
+check "IKEv1 不可用时不写 XAUTH 行" "0" "$(count_matches 'XAUTH' "$TMP/etc/ipsec.secrets")"
+check "IKEv1 不可用时仍写出强 PSK" "1" "$(count_matches 'MyStrongPsk2026' "$TMP/etc/ipsec.secrets")"
+mv "$TMP/xauth-generic.conf.off" "$TMP/xauth-generic.conf"
+
+# 但 IKEv1 可用时默认 account 仍然要拦
+rm -f "$TMP/etc/ipsec.secrets"
+rc="$(run_render "$TMP/uci")"
+check "IKEv1 可用时默认 account 仍拒绝启用" "1" "$([ "$rc" != "0" ] && echo 1 || echo 0)"
+
+# secret 是两条路共用的 PSK，IKEv1 不可用时也必须是改过的
+rm -f "$TMP/etc/ipsec.secrets"
+sed 's/^secret=.*/secret=changeme/' "$TMP/uci" > "$TMP/uci2"
+mv "$TMP/xauth-generic.conf" "$TMP/xauth-generic.conf.off"
+rc="$(run_render "$TMP/uci2")"
+check "IKEv1 不可用时默认 PSK 仍拒绝启用" "1" "$([ "$rc" != "0" ] && echo 1 || echo 0)"
+mv "$TMP/xauth-generic.conf.off" "$TMP/xauth-generic.conf"
+
 # 停用时不该因为凭据问题而失败（用户就是要关掉）
 {
 	echo "enabled=0"
