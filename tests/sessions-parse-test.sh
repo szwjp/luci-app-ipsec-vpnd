@@ -130,6 +130,39 @@ STATE_FILE="$STATE_FILE" SESSIONS_TMP="$SESSIONS_TMP" online_tmp="$online_tmp" n
 check "轮询一轮后落盘内容不变（不会每轮写 flash）" "0" \
 	"$(cmp -s "$TMP/state.prev" "$SESSIONS_TMP" && echo 0 || echo 1)"
 
+# --- 3b. last_seen 在 离线 → 在线 翻转时刷新（N1） ---------------------------
+# 离线历史行的 age 非空；它重新上线时 last_seen 应更新为 now，否则"最近使用"
+# 排序会把刚回来过的客户端排在很久没来的后面，超过 200 条时被优先淘汰。
+# 注意：持续在线期间不能每轮都刷新（上面那条 cmp 断言守着）。
+: > "$STATE_FILE"
+: > "$SESSIONS_TMP"
+printf 'rejoin|10.0.0.5\trejoin\t10.0.0.5\t10.9.8.30\t300 seconds\t500\n' > "$STATE_FILE"
+printf 'rejoin|10.0.0.5\trejoin\t10.0.0.5\t10.9.8.30\t5 seconds\n' > "$online_tmp"
+now=9000000
+STATE_FILE="$STATE_FILE" SESSIONS_TMP="$SESSIONS_TMP" online_tmp="$online_tmp" now="$now" \
+	. "$TMP/merge.sh" > /dev/null
+check "离线→在线时 last_seen 刷新为 now" "9000000" \
+	"$(awk -F'\t' '$1 == "rejoin|10.0.0.5" { print $6 }' "$SESSIONS_TMP")"
+
+# 持续在线：第二轮不应再刷新（否则每 5s 写一次 /etc）
+cp "$SESSIONS_TMP" "$TMP/state.rejoin"
+printf 'rejoin|10.0.0.5\trejoin\t10.0.0.5\t10.9.8.30\t10 seconds\n' > "$online_tmp"
+now=9000005
+STATE_FILE="$TMP/state.rejoin" SESSIONS_TMP="$SESSIONS_TMP" online_tmp="$online_tmp" now="$now" \
+	. "$TMP/merge.sh" > /dev/null
+check "持续在线时 last_seen 不再刷新" "9000000" \
+	"$(awk -F'\t' '$1 == "rejoin|10.0.0.5" { print $6 }' "$SESSIONS_TMP")"
+
+# 离线行（不在本轮 online 里）的 last_seen 原样保留
+: > "$STATE_FILE"
+printf 'gone|10.0.0.6\tgone\t10.0.0.6\t10.9.8.31\t400 seconds\t700\n' > "$STATE_FILE"
+: > "$online_tmp"
+now=9100000
+STATE_FILE="$STATE_FILE" SESSIONS_TMP="$SESSIONS_TMP" online_tmp="$online_tmp" now="$now" \
+	. "$TMP/merge.sh" > /dev/null
+check "离线行 last_seen 原样保留" "700" \
+	"$(awk -F'\t' '$1 == "gone|10.0.0.6" { print $6 }' "$SESSIONS_TMP")"
+
 # --- 4. 历史上限 200 --------------------------------------------------------
 : > "$STATE_FILE"
 i=1

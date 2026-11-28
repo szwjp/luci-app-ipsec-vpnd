@@ -66,7 +66,10 @@ json_err() {
 # Parse `ipsec statusall` from stdin into TAB-separated online rows:
 #   key\tuser\tremote\tvip\tage
 parse_statusall() {
-	awk '
+	# LC_ALL=C：这里用 substr 截断客户端可控的用户名，必须固定成字节语义。
+	# 不固定的话 busybox awk 按字符、gawk 按字节，同一份输入在两个工具链上
+	# 会得到不同结果，与 sanitize 脚本（head -c，字节语义）也不一致。
+	LC_ALL=C awk '
 function getsa(l) {
 	if (match(l, /^[ \t]*[A-Za-z0-9_.-]+\[[0-9]+\]:/)) {
 		s = substr(l, RSTART, RLENGTH - 1)
@@ -131,7 +134,11 @@ BEGIN { n = 0; last = "" }
 			gsub(/^[ \t"'"'"']+|[ \t"'"'"']+$/, "", v)
 			# 用户名完全由客户端可控（任何能连到 UDP 500 的人）。控制字符
 			# 会把 TSV 行撕开、字段错位并被持久化到历史文件里，这里统一剔除。
+			# 再截断到 64 字符：不限长的话客户端可以塞任意长的身份串，撑大
+			# /etc 状态文件与返回给 LuCI 的 JSON（只限行数不限行宽）。
+			# 与 luci-ipsec-vpnd-sanitize 的 MAXLEN 保持一致。
 			gsub(/[[:cntrl:]]/, "", v)
+			v = substr(v, 1, 64)
 			if (v != "") user[sa] = v
 		}
 		next
@@ -189,7 +196,8 @@ sessions() {
 	# 全量内容已经以 0644 落到 /tmp 上了 —— 每 5s 的一轮轮询都会重现这个窗口。
 	: > "$SESSIONS_TMP" && chmod 600 "$SESSIONS_TMP"
 
-	awk -F'\t' -v now="$now" -v MAXROWS=200 -v state_tmp="$SESSIONS_TMP" -v state="$STATE_FILE" '
+	# LC_ALL=C 理由同 parse_statusall：这里的 substr 截断必须是字节语义。
+	LC_ALL=C awk -F'\t' -v now="$now" -v MAXROWS=200 -v state_tmp="$SESSIONS_TMP" -v state="$STATE_FILE" '
 function jesc(s) {
 	gsub(/\\/, "\\\\", s)
 	gsub(/"/, "\\\"", s)
@@ -206,8 +214,14 @@ FILENAME == state {
 	if (!(key in seen)) { seen[key] = 1; order[++n] = key }
 	hu[key] = $2; hr[key] = $3; hv[key] = $4; ha[key] = $5; hl[key] = $6
 	historic[key] = 1
+	# 记下"上次落盘时它是否在线"：在线行落盘 age 为空、离线行落盘真实 age。
+	# 必须单独存：下面的在线分支会把 ha[key] 覆盖成本轮的真实 age。
+	was_active[key] = ($5 == "")
 	gsub(/[[:cntrl:]]/, "", hu[key]); gsub(/[[:cntrl:]]/, "", hr[key])
 	gsub(/[[:cntrl:]]/, "", hv[key]); gsub(/[[:cntrl:]]/, "", ha[key])
+	# 历史文件可能来自旧版本（那时没有长度限制），读入时也收一次口，
+	# 否则旧脏行会被原样写回并继续占着 JSON 响应。
+	hu[key] = substr(hu[key], 1, 64); hr[key] = substr(hr[key], 1, 64)
 	next
 }
 {
@@ -218,11 +232,15 @@ FILENAME == state {
 	gsub(/[[:cntrl:]]/, "", key)
 	active[key] = 1
 	if (!(key in seen)) { seen[key] = 1; order[++n] = key }
-	hu[key] = $2; hr[key] = $3; hv[key] = $4; ha[key] = $5
-	# last_seen 只在客户端第一次出现时写 now。每轮都写的话下面的 cmp 永远
-	# 不相等，页面开着时每 5 秒就往 /etc 重写一次状态文件 —— 持续擦写闪存。
-	# 历史文件里已有这一行（historic）就沿用原来的时间戳。
+	hu[key] = substr($2, 1, 64); hr[key] = substr($3, 1, 64)
+	hv[key] = $4; ha[key] = $5
+	# last_seen 的含义是"最后一次见到这个客户端"，只在状态**翻转**时写 now：
+	#   - 首次出现（不在历史里）
+	#   - 离线 → 在线（上次落盘时它不在线）
+	# 持续在线时不写：每轮都写会让下面的 cmp 永不相等，页面开着就每 5 秒
+	# 往 /etc 重写一次状态文件，持续擦写闪存（C1 回归的原因）。
 	if (!(key in historic)) hl[key] = now
+	else if (!was_active[key]) hl[key] = now
 	gsub(/[[:cntrl:]]/, "", hu[key]); gsub(/[[:cntrl:]]/, "", hr[key])
 	gsub(/[[:cntrl:]]/, "", hv[key]); gsub(/[[:cntrl:]]/, "", ha[key])
 }
